@@ -48,6 +48,22 @@ public partial class LiveProviderTests
     }
 
     [LiveTheory]
+    [InlineData(Surface.GeminiInteractions)]
+    public async Task Gemini_numeric_budget_routes_generation_to_generateContent(Surface surface)
+    {
+        var admission = new RecordingAdmission();
+        var service = Service(surface, new() { AdmissionPolicy = admission });
+        var request = Request(surface, "Compute 17 times 19. Reply with just the number.");
+        request.Model = "gemini-4-hydrogen";
+        request.Reasoning = new() { Gemini = new() { ThinkingBudget = 512 } };
+        request.Parameters.MaxOutputTokens = 768;
+
+        var response = await service.GenerateAsync(request);
+        Assert.Equal($"models/{request.Model}:generateContent", Assert.Single(admission.Calls).Endpoint);
+        Assert.Contains("323", Text(Assert.Single(response.Choices).Message));
+    }
+
+    [LiveTheory]
     [InlineData(Surface.Claude)]
     public async Task Claude_manual_thinking_budget(Surface surface)
     {

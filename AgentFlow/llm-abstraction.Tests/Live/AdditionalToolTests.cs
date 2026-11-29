@@ -55,7 +55,15 @@ public partial class LiveProviderTests
         var results = choice.Message.Content.OfType<ProviderToolResultContent>().ToList();
         Assert.NotEmpty(results);
         if (surface == Surface.GeminiInteractions)
-            Assert.Contains(results, result => !string.IsNullOrEmpty(result.SearchSuggestionsHtml));
+        {
+            var imageCalls = choice.Message.Content.OfType<ProviderToolCallContent>()
+                .Where(call => call.NativeRepresentation != null &&
+                    call.NativeRepresentation.Value.TryGetProperty("search_type", out var type) &&
+                    type.GetString() == "image_search")
+                .Select(call => call.Id).ToHashSet();
+            Assert.Contains(results, result => imageCalls.Contains(result.ToolCallId) &&
+                !string.IsNullOrWhiteSpace(result.SearchSuggestionsHtml));
+        }
         else
             Assert.Contains(results.SelectMany(b => b.Sources), source => !string.IsNullOrEmpty(source.ImageUrl));
     }

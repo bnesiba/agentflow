@@ -67,15 +67,19 @@ public sealed class ProviderServiceContractTests
         const string response = """
         {"id":"gem_1","model":"gemini-3.5-flash","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"Hi"}]}],"usage":{"total_input_tokens":1,"total_output_tokens":1,"total_tokens":2}}
         """;
-        var handler = new TestHttpMessageHandler(response);
+        var handler = new TestHttpMessageHandler(response, headers: new Dictionary<string, string>
+        {
+            ["x-goog-request-id"] = "req_gemini"
+        });
         using var client = new HttpClient(handler)
         {
             BaseAddress = new Uri("https://generativelanguage.googleapis.com/v1beta/")
         };
         var service = new GeminiService(client, "gemini-key");
 
-        await service.GenerateAsync(Request("gemini-3.5-flash"));
+        var result = await service.GenerateAsync(Request("gemini-3.5-flash"));
 
+        Assert.Equal("req_gemini", result.Transport!.RequestId);
         Assert.Equal(
             "https://generativelanguage.googleapis.com/v1beta/interactions",
             handler.LastRequest!.RequestUri!.ToString());

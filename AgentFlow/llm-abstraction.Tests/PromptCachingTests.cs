@@ -100,6 +100,31 @@ public sealed class PromptCachingTests
     }
 
     [Fact]
+    public void OpenAIPlacesBreakpointsOnTheMarkedImageAndFileOnly()
+    {
+        var request = Request("gpt-6-luna");
+        request.Messages[0].Content.Add(new ImageContent
+        {
+            Source = new() { Url = "https://example.org/map.png" },
+            Cache = new() { Ttl = PromptCacheTtl.TwelveHours }
+        });
+        request.Messages[0].Content.Add(new MediaContent
+        {
+            MediaType = "application/pdf",
+            Source = new() { FileId = "file-manual" },
+            Cache = new() { Ttl = PromptCacheTtl.ThirtyMinutes }
+        });
+
+        var json = Serialize(new OpenAIConverter().ConvertRequest(request));
+        var content = json["input"]![0]!["content"]!;
+        Assert.Null(content[0]!["prompt_cache_breakpoint"]);
+        Assert.Equal("input_image", content[1]!["type"]!.GetValue<string>());
+        Assert.Equal("12h", content[1]!["prompt_cache_breakpoint"]!["ttl"]!.GetValue<string>());
+        Assert.Equal("input_file", content[2]!["type"]!.GetValue<string>());
+        Assert.Equal("30m", content[2]!["prompt_cache_breakpoint"]!["ttl"]!.GetValue<string>());
+    }
+
+    [Fact]
     public void OpenAIRejectsOnlyUnrepresentableBreakpointPlacements()
     {
         var request = Request("gpt-future-99");

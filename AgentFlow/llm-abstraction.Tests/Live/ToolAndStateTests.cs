@@ -102,6 +102,15 @@ public partial class LiveProviderTests
         })];
         var choice = Assert.Single((await Service(surface).GenerateAsync(request)).Choices);
         Assert.Contains(choice.Message.Evidence.Sources, s => Uri.TryCreate(s.Uri, UriKind.Absolute, out _));
+        if (surface is Surface.OpenAI or Surface.Claude)
+        {
+            Assert.All(choice.Message.Evidence.Sources, source =>
+            {
+                Assert.True(Uri.TryCreate(source.Uri, UriKind.Absolute, out var uri));
+                Assert.True(uri.Host.Equals("nasa.gov", StringComparison.OrdinalIgnoreCase) ||
+                    uri.Host.EndsWith(".nasa.gov", StringComparison.OrdinalIgnoreCase), source.Uri);
+            });
+        }
         Assert.Contains(choice.Message.Content, b => b is ProviderToolCallContent or ProviderToolResultContent);
         Assert.True(!string.IsNullOrWhiteSpace(Text(choice.Message)), $"Search returned no answer text (finish reason: {choice.FinishReason}).");
     }
