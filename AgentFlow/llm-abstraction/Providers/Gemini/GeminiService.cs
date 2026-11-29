@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -12,6 +13,7 @@ using LLMAbstraction.Core.Models;
 using LLMAbstraction.Core.Errors;
 using LLMAbstraction.Core;
 using LLMAbstraction.Core.Transport;
+using LLMAbstraction.Core.Validation;
 using LLMAbstraction.Providers.Gemini.Models;
 
 namespace LLMAbstraction.Providers.Gemini
@@ -87,7 +89,7 @@ namespace LLMAbstraction.Providers.Gemini
 
             // Build endpoint URL with model and API key
             // Gemini uses model in the URL path
-            var endpoint = $"models/{request.Model}:generateContent";
+            var endpoint = $"{ModelPath(request.Model)}:generateContent";
 
             // Serialize request
             var jsonOptions = new JsonSerializerOptions
@@ -146,8 +148,9 @@ namespace LLMAbstraction.Providers.Gemini
                 GenerateContentRequest = _converter.ConvertRequest(request)
             };
             var jsonOptions = JsonOptions();
+            countRequest.GenerateContentRequest.Model = ModelPath(request.Model);
             var jsonContent = JsonSerializer.Serialize(countRequest, jsonOptions);
-            var endpoint = $"models/{request.Model}:countTokens";
+            var endpoint = $"{ModelPath(request.Model)}:countTokens";
             using var transportResponse = await _transport.SendAsync(
                 () => CreateJsonRequest(endpoint, jsonContent),
                 endpoint,
@@ -349,6 +352,8 @@ namespace LLMAbstraction.Providers.Gemini
         {
             ArgumentNullException.ThrowIfNull(request);
             ArgumentNullException.ThrowIfNull(request.Prefix);
+            if (ModelCapabilityRegistry.IsGemini4(request.Prefix.Model))
+                throw new NotSupportedException("Gemini 4 models use implicit caching and cannot create cachedContent resources.");
             ValidateExpiration(request.Ttl, request.ExpireTime, allowNeither: true);
             if (request.DisplayName?.Length > 128)
                 throw new ArgumentException("Gemini cached-content DisplayName cannot exceed 128 Unicode characters.", nameof(request));
@@ -390,7 +395,10 @@ namespace LLMAbstraction.Providers.Gemini
                 : $"{seconds:0.#########}s";
         }
 
-        public async IAsyncEnumerable<StreamChunk> StreamAsync(
+        public IAsyncEnumerable<StreamChunk> StreamAsync(UnifiedRequest request, CancellationToken cancellationToken = default) =>
+            ProviderStream.Observe(StreamCoreAsync(request, cancellationToken), LLMProvider.Gemini, cancellationToken);
+
+        private async IAsyncEnumerable<StreamChunk> StreamCoreAsync(
             UnifiedRequest request,
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
@@ -411,7 +419,7 @@ namespace LLMAbstraction.Providers.Gemini
                 DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
             };
             var jsonContent = JsonSerializer.Serialize(geminiRequest, jsonOptions);
-            var endpoint = $"models/{request.Model}:streamGenerateContent?alt=sse";
+            var endpoint = $"{ModelPath(request.Model)}:streamGenerateContent?alt=sse";
             using var transportResponse = await _transport.SendAsync(
                 () => CreateJsonRequest(endpoint, jsonContent),
                 endpoint,
@@ -438,13 +446,17 @@ namespace LLMAbstraction.Providers.Gemini
             var accumulatedMessages = new Dictionary<int, UnifiedMessage>();
             var transportAttached = false;
 
-            while (!reader.EndOfStream)
+            while (true)
             {
-                var line = await reader.ReadLineAsync();
+                var line = await reader.ReadLineAsync(cancellationToken);
+                if (line == null) break;
                 if (string.IsNullOrWhiteSpace(line) || !line.StartsWith("data: "))
                     continue;
 
                 var data = line.Substring(6);
+                using (var document = JsonDocument.Parse(data))
+                    if (document.RootElement.TryGetProperty("error", out _))
+                        throw ProviderErrorParser.Create(LLMProvider.Gemini, response, data, transportResponse.Metadata);
                 GeminiStreamChunk? chunk;
                 try
                 {
@@ -642,6 +654,8 @@ namespace LLMAbstraction.Providers.Gemini
             if (interaction == null)
                 throw new InvalidOperationException("Failed to deserialize Gemini Interactions response");
 
+            if (interaction.Status is "failed" or "cancelled")
+                throw ProviderErrorParser.Create(LLMProvider.Gemini, response, responseJson, transportResponse.Metadata);
             var unified = _interactionsConverter.ConvertResponse(interaction);
             unified.Transport = transportResponse.Metadata;
             if (nativeRequest.Store && unified.Continuation != null)
@@ -680,9 +694,12 @@ namespace LLMAbstraction.Providers.Gemini
             using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
             using var reader = new StreamReader(stream);
             var transportAttached = false;
-            while (!reader.EndOfStream)
+            var steps = new SortedDictionary<int, JsonObject>();
+            var argumentBuffers = new Dictionary<int, StringBuilder>();
+            while (true)
             {
                 var line = await reader.ReadLineAsync(cancellationToken);
+                if (line == null) break;
                 if (string.IsNullOrWhiteSpace(line) || !line.StartsWith("data: ", StringComparison.Ordinal))
                     continue;
 
@@ -704,19 +721,113 @@ namespace LLMAbstraction.Providers.Gemini
                     continue;
 
                 if (streamEvent.EventType == "error")
-                    throw new InvalidOperationException($"Gemini Interactions stream failed: {streamEvent.Error}");
+                    throw ProviderErrorParser.Create(LLMProvider.Gemini, response, line.Substring(6), transportResponse.Metadata);
+
+                var stepIndex = streamEvent.Index ?? 0;
+                if (streamEvent.EventType == "step.start" && streamEvent.Step is JsonElement initialStep)
+                {
+                    steps[stepIndex] = JsonNode.Parse(initialStep.GetRawText())!.AsObject();
+                    if (GetString(initialStep, "type") == "function_call")
+                        argumentBuffers[stepIndex] = new StringBuilder();
+                    var initialContent = new List<ContentBlock>();
+                    GeminiInteractionsConverter.ProjectStep(initialStep, initialContent);
+                    if (initialContent.Any(block => block is TextContent or ToolCallContent))
+                    yield return AttachTransport(new StreamChunk
+                    {
+                        Model = request.Model,
+                        Delta = new StreamDelta
+                        {
+                            Content = string.Concat(initialContent.OfType<TextContent>().Select(text => text.Text)),
+                            ToolCalls = initialContent.OfType<ToolCallContent>().Select(call => new ToolCallDelta
+                            {
+                                Index = stepIndex, Id = call.Id, Name = call.Name, Type = "function"
+                            }).ToList()
+                        }
+                    }, transportResponse.Metadata, ref transportAttached);
+                }
+                if (streamEvent.EventType == "step.delta" && streamEvent.Delta is JsonElement stepDelta &&
+                    steps.TryGetValue(stepIndex, out var activeStep))
+                {
+                    var fragment = GetString(stepDelta, "type") == "arguments_delta"
+                        ? GetString(stepDelta, "arguments")
+                        : GetString(stepDelta, "arguments_delta") ?? GetString(stepDelta, "partial_arguments");
+                    if (fragment != null && argumentBuffers.TryGetValue(stepIndex, out var buffer))
+                    {
+                        buffer.Append(fragment);
+                        yield return AttachTransport(new StreamChunk
+                        {
+                            Model = request.Model,
+                            Delta = new StreamDelta
+                            {
+                                ToolCalls = new List<ToolCallDelta> { new()
+                                {
+                                    Index = stepIndex, Id = activeStep["id"]?.GetValue<string>(),
+                                    Name = activeStep["name"]?.GetValue<string>(), Arguments = fragment, Type = "function"
+                                }}
+                            }
+                        }, transportResponse.Metadata, ref transportAttached);
+                    }
+                    if (GetString(stepDelta, "type") == "text")
+                    {
+                        activeStep["content"] ??= new JsonArray();
+                        var content = activeStep["content"]!.AsArray();
+                        var text = content.OfType<JsonObject>().LastOrDefault(part => part["type"]?.GetValue<string>() == "text");
+                        if (text == null) { text = new JsonObject { ["type"] = "text", ["text"] = "" }; content.Add(text); }
+                        text["text"] = (text["text"]?.GetValue<string>() ?? "") + GetString(stepDelta, "text");
+                    }
+                    if (GetString(stepDelta, "type") == "text_annotation_delta" &&
+                        activeStep["content"] is JsonArray annotatedContent &&
+                        annotatedContent.OfType<JsonObject>().LastOrDefault(part => part["type"]?.GetValue<string>() == "text") is JsonObject annotatedText &&
+                        stepDelta.TryGetProperty("annotation", out var annotation))
+                    {
+                        var annotations = annotatedText["annotations"] as JsonArray;
+                        if (annotations == null) { annotations = new JsonArray(); annotatedText["annotations"] = annotations; }
+                        annotations.Add(JsonNode.Parse(annotation.GetRawText()));
+                    }
+                    if (stepDelta.TryGetProperty("signature", out var signature))
+                        activeStep["signature"] = JsonNode.Parse(signature.GetRawText());
+                    if (GetString(stepDelta, "type") is "google_search_call" or "google_search_result")
+                    {
+                        foreach (var field in stepDelta.EnumerateObject())
+                            activeStep[field.Name] = JsonNode.Parse(field.Value.GetRawText());
+                    }
+                    if (GetString(stepDelta, "type") == "thought_summary" &&
+                        stepDelta.TryGetProperty("content", out var summary))
+                    {
+                        activeStep["summary"] ??= new JsonArray();
+                        activeStep["summary"]!.AsArray().Add(JsonNode.Parse(summary.GetRawText()));
+                    }
+                }
+                if (streamEvent.EventType == "step.stop" && streamEvent.Step is JsonElement fullStep)
+                    steps[stepIndex] = JsonNode.Parse(fullStep.GetRawText())!.AsObject();
+                if (streamEvent.EventType == "step.stop" && steps.TryGetValue(stepIndex, out var finishedStep))
+                {
+                    if (argumentBuffers.TryGetValue(stepIndex, out var argumentsBuffer) && argumentsBuffer.Length > 0)
+                        finishedStep["arguments"] = JsonNode.Parse(argumentsBuffer.ToString());
+                    if (finishedStep["type"]?.GetValue<string>() == "function_call")
+                        yield return AttachTransport(new StreamChunk
+                        {
+                            Model = request.Model,
+                            Delta = new StreamDelta { ToolCalls = new List<ToolCallDelta> { new()
+                            {
+                                Index = stepIndex, Id = finishedStep["id"]?.GetValue<string>(),
+                                Name = finishedStep["name"]?.GetValue<string>(),
+                                CompleteArguments = finishedStep["arguments"]?.ToJsonString(), IsComplete = true, Type = "function"
+                            } } }
+                        }, transportResponse.Metadata, ref transportAttached);
+                }
 
                 if (streamEvent.EventType is "step.start" or "step.stop" &&
-                    streamEvent.Step is JsonElement step)
+                    steps.TryGetValue(stepIndex, out var searchStep))
                 {
-                    var stepType = GetString(step, "type");
-                    var projected = new List<ContentBlock>();
-                    GeminiInteractionsConverter.ProjectStep(step, projected);
+                    var stepType = searchStep["type"]?.GetValue<string>();
                     var shouldEmit =
                         (streamEvent.EventType == "step.start" && stepType == "google_search_call") ||
                         (streamEvent.EventType == "step.stop" && stepType == "google_search_result");
                     if (shouldEmit)
                     {
+                        var projected = new List<ContentBlock>();
+                        GeminiInteractionsConverter.ProjectStep(JsonSerializer.SerializeToElement(searchStep), projected);
                         yield return AttachTransport(new StreamChunk
                         {
                             Model = request.Model,
@@ -770,6 +881,10 @@ namespace LLMAbstraction.Providers.Gemini
 
                 if (streamEvent.EventType == "interaction.completed" && streamEvent.Interaction != null)
                 {
+                    if (streamEvent.Interaction.Steps.Count == 0)
+                        streamEvent.Interaction.Steps = steps.Values.Select(step => JsonSerializer.SerializeToElement(step)).ToList();
+                    if (streamEvent.Interaction.Status is "failed" or "cancelled")
+                        throw ProviderErrorParser.Create(LLMProvider.Gemini, response, JsonSerializer.Serialize(streamEvent.Interaction), transportResponse.Metadata);
                     var completed = _interactionsConverter.ConvertResponse(streamEvent.Interaction);
                     if (nativeRequest.Store && completed.Continuation != null)
                     {
@@ -789,12 +904,16 @@ namespace LLMAbstraction.Providers.Gemini
                         Continuation = completed.Continuation,
                         ProviderMetadata = completed.ProviderMetadata
                     }, transportResponse.Metadata, ref transportAttached);
+                    yield break;
                 }
             }
         }
 
         private static HttpRequestMessage CreateJsonRequest(string endpoint, string json) =>
             CreateRequest(HttpMethod.Post, endpoint, json);
+
+        private static string ModelPath(string model) =>
+            model.StartsWith("models/", StringComparison.Ordinal) ? model : $"models/{model}";
 
         private static HttpRequestMessage CreateRequest(
             HttpMethod method,
@@ -833,10 +952,7 @@ namespace LLMAbstraction.Providers.Gemini
 
         private static bool RequiresGenerateContent(UnifiedRequest request)
         {
-            return request.Parameters.Temperature != null ||
-                request.Parameters.TopP != null ||
-                request.Parameters.TopK != null ||
-                request.Reasoning?.Gemini?.ThinkingBudget != null ||
+            return request.Reasoning?.Gemini?.ThinkingBudget != null ||
                 !string.IsNullOrWhiteSpace(request.Cache?.Gemini?.CachedContentName) ||
                 request.Tools?.OfType<ProviderTool>().Any(tool =>
                 tool.Capability == ProviderToolCapability.WebSearch &&

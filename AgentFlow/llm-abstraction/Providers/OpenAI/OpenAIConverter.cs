@@ -19,8 +19,8 @@ namespace LLMAbstraction.Providers.OpenAI
         private static readonly HashSet<string> ProtectedRequestFields = new(StringComparer.Ordinal)
         {
             "model", "input", "previous_response_id", "instructions", "max_output_tokens",
-            "temperature", "top_p", "stream", "tools", "tool_choice", "parallel_tool_calls",
-            "text", "reasoning", "user", "metadata", "include", "prompt_cache_key",
+             "stream", "tools", "tool_choice", "parallel_tool_calls",
+            "text", "reasoning", "safety_identifier", "user", "metadata", "include", "prompt_cache_key",
             "prompt_cache_options", "prompt_cache_retention"
         };
         private static readonly JsonSerializerOptions NativeJsonOptions = new()
@@ -44,10 +44,10 @@ namespace LLMAbstraction.Providers.OpenAI
                 Input = ConvertInput(request),
                 Instructions = UnifiedRequestNormalization.CombineInstructions(request),
                 MaxOutputTokens = request.Parameters.MaxOutputTokens,
-                Temperature = request.Parameters.Temperature,
-                TopP = request.Parameters.TopP,
+
+
                 Stream = request.Parameters.Stream,
-                User = request.Metadata?.UserId,
+                SafetyIdentifier = request.Metadata?.UserId,
                 Metadata = request.Metadata?.Tags,
                 PromptCacheKey = request.Cache?.OpenAI?.CacheKey,
                 PromptCacheOptions = ConvertPromptCacheOptions(request),
@@ -128,6 +128,25 @@ namespace LLMAbstraction.Providers.OpenAI
             {
                 switch (item.Type)
                 {
+                    case "reasoning":
+                        if (item.ExtensionData?.TryGetValue("summary", out var summary) == true &&
+                            summary.ValueKind == JsonValueKind.Array)
+                        {
+                            var parts = summary.EnumerateArray()
+                                .Where(part => part.ValueKind == JsonValueKind.Object && part.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String)
+                                .Select(part => part.GetProperty("text").GetString())
+                                .Where(text => !string.IsNullOrWhiteSpace(text));
+                            var summaryText = string.Join("\n", parts);
+                            if (summaryText.Length > 0)
+                            {
+                                message.Content.Add(new ReasoningSummaryContent
+                                {
+                                    Text = summaryText,
+                                    NativeRepresentation = ProviderNativeRepresentation.Create(ProviderIds.OpenAI, JsonSerializer.SerializeToElement(item, NativeJsonOptions))
+                                });
+                            }
+                        }
+                        break;
                     case "message":
                         AddMessageContent(message, item);
                         break;
@@ -337,7 +356,9 @@ namespace LLMAbstraction.Providers.OpenAI
                             {
                                 { "type", "function_call_output" },
                                 { "call_id", toolResult.ToolCallId },
-                                { "output", SerializeToolResult(toolResult.Output) }
+                                { "output", toolResult.IsError == true
+                                    ? JsonSerializer.Serialize(new { error = toolResult.Output })
+                                    : SerializeToolResult(toolResult.Output) }
                             });
                             break;
 
@@ -486,8 +507,20 @@ namespace LLMAbstraction.Providers.OpenAI
             PromptCacheDirective? directive)
         {
             if (directive != null)
-                item["prompt_cache_breakpoint"] = new Dictionary<string, object> { ["mode"] = "explicit" };
+                item["prompt_cache_breakpoint"] = new OpenAIPromptCacheConfig
+                {
+                    Mode = "explicit",
+                    Ttl = ConvertCacheTtl(directive.Ttl)
+                };
         }
+
+        private static string? ConvertCacheTtl(PromptCacheTtl? ttl) => ttl switch
+        {
+            null => null,
+            PromptCacheTtl.ThirtyMinutes => "30m",
+            PromptCacheTtl.TwelveHours => "12h",
+            _ => throw new ArgumentOutOfRangeException(nameof(ttl))
+        };
 
         private static OpenAIPromptCacheConfig? ConvertPromptCacheOptions(UnifiedRequest request)
         {
@@ -500,7 +533,7 @@ namespace LLMAbstraction.Providers.OpenAI
                 _ when hasBreakpoints => "explicit",
                 _ => null
             };
-            var ttl = request.Cache?.Ttl == PromptCacheTtl.ThirtyMinutes ? "30m" : null;
+            var ttl = ConvertCacheTtl(request.Cache?.Ttl);
             return mode != null || ttl != null
                 ? new OpenAIPromptCacheConfig { Mode = mode, Ttl = ttl }
                 : null;
@@ -533,13 +566,20 @@ namespace LLMAbstraction.Providers.OpenAI
 
         private static OpenAIResponseTool ConvertFunctionTool(FunctionTool tool)
         {
+            if (tool.Strict == true)
+            {
+                var errors = JsonSchemaAnalyzer.Analyze(new JsonSchemaDefinition { Schema = tool.Parameters })
+                    .Where(diagnostic => diagnostic.Severity == RequestDiagnosticSeverity.Error).ToList();
+                if (errors.Count > 0)
+                    throw new ArgumentException($"Strict tool '{tool.Name}' schema is invalid: " + string.Join(" ", errors.Select(error => error.Message)));
+            }
             return new OpenAIResponseTool
             {
                 Type = "function",
                 Name = tool.Name,
                 Description = tool.Description,
                 Parameters = tool.Parameters,
-                Strict = tool.Strict ?? true
+                Strict = tool.Strict ?? false
             };
         }
 

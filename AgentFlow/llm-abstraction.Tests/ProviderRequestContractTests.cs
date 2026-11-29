@@ -17,11 +17,12 @@ public sealed class ProviderRequestContractTests
         {
             Model = "claude-sonnet-4-6",
             Instructions = "Be concise.",
+            Metadata = new() { UserId = "user-17" },
             Messages = { new UnifiedMessage(MessageRole.User, "Weather?") },
             Parameters = new GenerationParameters
             {
                 MaxOutputTokens = 4096,
-                TopP = 0.95,
+
                 StopSequences = new List<string> { "END" }
             },
             Reasoning = new ReasoningOptions
@@ -35,7 +36,7 @@ public sealed class ProviderRequestContractTests
                 }
             },
             Tools = new List<ToolDefinition> { WeatherTool(strict: true) },
-            ToolChoice = new ToolChoice { Type = ToolChoiceType.Auto },
+            ToolChoice = new ToolChoice { Type = ToolChoiceType.Auto, DisableParallelToolUse = true },
             Output = WeatherOutputFormat()
         };
 
@@ -44,8 +45,9 @@ public sealed class ProviderRequestContractTests
         Assert.Equal("claude-sonnet-4-6", Text(json, "model"));
         Assert.Equal(4096, Number(json, "max_tokens"));
         Assert.Equal("Be concise.", Text(json, "system"));
+        Assert.Equal("user-17", Text(json["metadata"]!, "user_id"));
         Assert.Null(json["temperature"]); // incompatible with manual thinking
-        Assert.Equal(0.95, Double(json, "top_p"));
+        Assert.Null(json["top_p"]);
         Assert.Null(json["top_k"]); // incompatible with manual thinking
         Assert.Equal("enabled", Text(json["thinking"]!, "type"));
         Assert.Equal(1024, Number(json["thinking"]!, "budget_tokens"));
@@ -54,6 +56,8 @@ public sealed class ProviderRequestContractTests
         Assert.Equal("get_weather", Text(json["tools"]![0]!, "name"));
         Assert.Equal("object", Text(json["tools"]![0]!["input_schema"]!, "type"));
         Assert.Equal("auto", Text(json["tool_choice"]!, "type"));
+        Assert.True(json["tools"]![0]!["strict"]!.GetValue<bool>());
+        Assert.True(json["tool_choice"]!["disable_parallel_tool_use"]!.GetValue<bool>());
         Assert.Equal("json_schema", Text(json["output_config"]!["format"]!, "type"));
     }
 
@@ -72,6 +76,7 @@ public sealed class ProviderRequestContractTests
     public void OpenAIAdvancedRequestMatchesResponsesApiShape()
     {
         var request = BasicRequest("gpt-5.6");
+        request.Metadata = new() { UserId = "user-17", Tags = new() { ["suite"] = "contract" } };
         request.Instructions = "Be concise.";
         request.Messages[0].Content.Add(new ImageContent
         {
@@ -104,6 +109,8 @@ public sealed class ProviderRequestContractTests
 
         var json = Serialize(new OpenAIConverter().ConvertRequest(request));
 
+        Assert.Equal("user-17", Text(json, "safety_identifier"));
+        Assert.Equal("contract", Text(json["metadata"]!, "suite"));
         Assert.Equal("input_text", Text(json["input"]![0]!["content"]![0]!, "type"));
         Assert.Equal("input_image", Text(json["input"]![0]!["content"]![1]!, "type"));
         Assert.Equal("input_file", Text(json["input"]![0]!["content"]![2]!, "type"));

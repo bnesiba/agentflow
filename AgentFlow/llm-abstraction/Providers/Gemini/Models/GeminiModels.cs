@@ -9,6 +9,9 @@ namespace LLMAbstraction.Providers.Gemini.Models
     /// </summary>
     public class GeminiGenerateRequest
     {
+        [JsonPropertyName("model")]
+        public string? Model { get; set; }
+
         [JsonPropertyName("contents")]
         public List<GeminiContent> Contents { get; set; } = new();
 
@@ -228,14 +231,8 @@ namespace LLMAbstraction.Providers.Gemini.Models
         [JsonPropertyName("maxOutputTokens")]
         public int? MaxOutputTokens { get; set; }
 
-        [JsonPropertyName("temperature")]
-        public double? Temperature { get; set; }
 
-        [JsonPropertyName("topP")]
-        public double? TopP { get; set; }
 
-        [JsonPropertyName("topK")]
-        public int? TopK { get; set; }
 
         [JsonPropertyName("stopSequences")]
         public List<string>? StopSequences { get; set; }
@@ -318,7 +315,7 @@ namespace LLMAbstraction.Providers.Gemini.Models
         [JsonPropertyName("description")]
         public string Description { get; set; } = string.Empty;
 
-        [JsonPropertyName("parameters")]
+        [JsonPropertyName("parametersJsonSchema")]
         public Dictionary<string, object> Parameters { get; set; } = new();
     }
 

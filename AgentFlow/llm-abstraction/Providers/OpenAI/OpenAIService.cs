@@ -108,6 +108,8 @@ namespace LLMAbstraction.Providers.OpenAI
                 throw new InvalidOperationException("Failed to deserialize OpenAI response");
             }
 
+            if (openAIResponse.Status == "failed")
+                throw ProviderErrorParser.Create(LLMProvider.OpenAI, response, responseJson, transportResponse.Metadata);
             var converted = _converter.ConvertResponse(openAIResponse);
             converted.Transport = transportResponse.Metadata;
             return converted;
@@ -161,7 +163,10 @@ namespace LLMAbstraction.Providers.OpenAI
             };
         }
 
-        public async IAsyncEnumerable<StreamChunk> StreamAsync(
+        public IAsyncEnumerable<StreamChunk> StreamAsync(UnifiedRequest request, CancellationToken cancellationToken = default) =>
+            ProviderStream.Observe(StreamCoreAsync(request, cancellationToken), LLMProvider.OpenAI, cancellationToken);
+
+        private async IAsyncEnumerable<StreamChunk> StreamCoreAsync(
             UnifiedRequest request,
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
@@ -197,9 +202,11 @@ namespace LLMAbstraction.Providers.OpenAI
             var streamState = new OpenAIStreamState();
             var transportAttached = false;
 
-            while (!reader.EndOfStream)
+            var receivedTerminal = false;
+            while (true)
             {
-                var line = await reader.ReadLineAsync();
+                var line = await reader.ReadLineAsync(cancellationToken);
+                if (line == null) break;
                 if (string.IsNullOrWhiteSpace(line) || !line.StartsWith("data: "))
                     continue;
 
@@ -222,6 +229,9 @@ namespace LLMAbstraction.Providers.OpenAI
                 if (streamEvent == null)
                     continue;
 
+                if (streamEvent.Type is "error" or "response.failed")
+                    throw ProviderErrorParser.Create(LLMProvider.OpenAI, response, data, transportResponse.Metadata);
+                receivedTerminal |= streamEvent.Type is "response.completed" or "response.incomplete" or "response.failed";
                 var converted = ConvertStreamEvent(streamEvent, streamState);
                 if (converted != null)
                 {
@@ -233,6 +243,8 @@ namespace LLMAbstraction.Providers.OpenAI
                     yield return converted;
                 }
             }
+            if (!receivedTerminal)
+                throw new IOException("Provider stream ended before a terminal event.");
         }
 
         private static JsonSerializerOptions CreateJsonOptions()
@@ -260,7 +272,7 @@ namespace LLMAbstraction.Providers.OpenAI
             json.Remove("top_p");
             json.Remove("stream");
             json.Remove("include");
-            json.Remove("user");
+            json.Remove("safety_identifier");
             json.Remove("metadata");
             return json.ToJsonString(options);
         }
@@ -297,7 +309,7 @@ namespace LLMAbstraction.Providers.OpenAI
                         {
                             Id = state.ResponseId,
                             Model = state.Model,
-                            ChoiceIndex = streamEvent.OutputIndex ?? 0,
+                            ChoiceIndex = 0,
                             Delta = new StreamDelta { ContentBlocks = searchMessage.Content }
                         };
                     }
@@ -310,7 +322,7 @@ namespace LLMAbstraction.Providers.OpenAI
                     {
                         Id = state.ResponseId,
                         Model = state.Model,
-                        ChoiceIndex = outputIndex,
+                        ChoiceIndex = 0,
                         Delta = new StreamDelta
                         {
                             ToolCalls = new List<ToolCallDelta>
@@ -328,12 +340,18 @@ namespace LLMAbstraction.Providers.OpenAI
                         }
                     };
 
+                case "response.reasoning_summary_text.delta":
+                    return new StreamChunk
+                    {
+                        Id = state.ResponseId, Model = state.Model, ChoiceIndex = 0,
+                        Delta = new StreamDelta { ContentBlocks = new List<ContentBlock> { new ReasoningSummaryContent { Text = streamEvent.Delta ?? string.Empty } } }
+                    };
                 case "response.output_text.delta":
                     return new StreamChunk
                     {
                         Id = state.ResponseId,
                         Model = state.Model,
-                        ChoiceIndex = streamEvent.OutputIndex ?? 0,
+                        ChoiceIndex = 0,
                         Delta = new StreamDelta
                         {
                             Content = streamEvent.Delta
@@ -346,7 +364,7 @@ namespace LLMAbstraction.Providers.OpenAI
                     {
                         Id = state.ResponseId,
                         Model = state.Model,
-                        ChoiceIndex = streamEvent.OutputIndex ?? 0,
+                        ChoiceIndex = 0,
                         Delta = new StreamDelta
                         {
                             ToolCalls = new List<ToolCallDelta>
@@ -371,7 +389,7 @@ namespace LLMAbstraction.Providers.OpenAI
                     {
                         Id = state.ResponseId,
                         Model = state.Model,
-                        ChoiceIndex = streamEvent.OutputIndex ?? 0,
+                        ChoiceIndex = 0,
                         Delta = new StreamDelta
                         {
                             ToolCalls = new List<ToolCallDelta>
@@ -403,7 +421,7 @@ namespace LLMAbstraction.Providers.OpenAI
                     {
                         Id = state.ResponseId,
                         Model = state.Model,
-                        ChoiceIndex = completedIndex,
+                        ChoiceIndex = 0,
                         Delta = new StreamDelta
                         {
                             ToolCalls = new List<ToolCallDelta>
@@ -441,6 +459,9 @@ namespace LLMAbstraction.Providers.OpenAI
                             ? _converter.ConvertResponse(streamEvent.Response).Choices[0].Message
                             : null
                     };
+
+                case "error":
+                    throw new InvalidOperationException("OpenAI streaming error: " + JsonSerializer.Serialize(streamEvent));
 
                 case "response.failed":
                     return new StreamChunk

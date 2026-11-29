@@ -18,7 +18,7 @@ namespace LLMAbstraction.Providers.Claude
     {
         private static readonly HashSet<string> ProtectedRequestFields = new(StringComparer.Ordinal)
         {
-            "model", "max_tokens", "messages", "system", "temperature", "top_p", "top_k",
+            "model", "max_tokens", "messages", "system",
             "stop_sequences", "stream", "tools", "tool_choice", "output_config", "thinking", "metadata",
             "cache_control"
         };
@@ -48,9 +48,9 @@ namespace LLMAbstraction.Providers.Claude
                 CacheControl = request.Cache?.Mode == PromptCacheMode.PreferReuse
                     ? ConvertCacheControl(request.Cache.Ttl)
                     : null,
-                Temperature = SupportsTemperature(thinking) ? request.Parameters.Temperature : null,
-                TopP = SupportsTopP(thinking, request.Parameters.TopP) ? request.Parameters.TopP : null,
-                TopK = SupportsTopK(thinking) ? request.Parameters.TopK : null,
+
+
+
                 StopSequences = request.Parameters.StopSequences,
                 Stream = request.Parameters.Stream,
                 Thinking = thinking,
@@ -76,25 +76,6 @@ namespace LLMAbstraction.Providers.Claude
             return claudeRequest;
         }
 
-        private static bool SupportsTemperature(ClaudeThinkingConfig? thinking)
-        {
-            return !IsThinkingEnabled(thinking);
-        }
-
-        private static bool SupportsTopK(ClaudeThinkingConfig? thinking)
-        {
-            return !IsThinkingEnabled(thinking);
-        }
-
-        private static bool SupportsTopP(ClaudeThinkingConfig? thinking, double? topP)
-        {
-            return !IsThinkingEnabled(thinking) || topP == null || topP >= 0.95 && topP <= 1.0;
-        }
-
-        private static bool IsThinkingEnabled(ClaudeThinkingConfig? thinking)
-        {
-            return thinking?.Type == "enabled" || thinking?.Type == "adaptive";
-        }
 
         public UnifiedResponse ConvertResponse(ClaudeMessageResponse response)
         {
@@ -115,9 +96,9 @@ namespace LLMAbstraction.Providers.Claude
                 },
                 Usage = new UsageInfo
                 {
-                    InputTokens = response.Usage.InputTokens,
+                    InputTokens = response.Usage.InputTokens + (response.Usage.CacheCreationInputTokens ?? 0) + (response.Usage.CacheReadInputTokens ?? 0),
                     OutputTokens = response.Usage.OutputTokens,
-                    TotalTokens = response.Usage.InputTokens + response.Usage.OutputTokens,
+                    TotalTokens = response.Usage.InputTokens + (response.Usage.CacheCreationInputTokens ?? 0) + (response.Usage.CacheReadInputTokens ?? 0) + response.Usage.OutputTokens,
                     CacheCreationTokens = response.Usage.CacheCreationInputTokens,
                     CacheWriteTokens = response.Usage.CacheCreationInputTokens,
                     CacheWrite5MinuteTokens = response.Usage.CacheCreation?.Ephemeral5mInputTokens ?? response.Usage.Ephemeral5mInputTokens,
@@ -473,19 +454,20 @@ namespace LLMAbstraction.Providers.Claude
 
             return toolChoice.Type switch
             {
-                ToolChoiceType.Auto => new { type = "auto" },
+                ToolChoiceType.Auto => new { type = "auto", disable_parallel_tool_use = toolChoice.DisableParallelToolUse },
                 ToolChoiceType.None => new { type = "none" },
-                ToolChoiceType.Required => new { type = "any" },
+                ToolChoiceType.Required => new { type = "any", disable_parallel_tool_use = toolChoice.DisableParallelToolUse },
                 ToolChoiceType.Specific => new
                 {
                     type = "tool",
+                    disable_parallel_tool_use = toolChoice.DisableParallelToolUse,
                     name = tools?.OfType<ProviderTool>().Any(tool =>
                         tool.Id == toolChoice.ToolName &&
                         tool.Capability == ProviderToolCapability.WebSearch) == true
                             ? "web_search"
                             : toolChoice.ToolName
                 },
-                _ => new { type = "auto" }
+                _ => new { type = "auto", disable_parallel_tool_use = toolChoice.DisableParallelToolUse }
             };
         }
 

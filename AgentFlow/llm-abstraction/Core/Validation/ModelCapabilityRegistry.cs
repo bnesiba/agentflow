@@ -47,17 +47,20 @@ namespace LLMAbstraction.Core.Validation
         public CapabilitySupport ThinkingBudget { get; init; }
         public CapabilitySupport AnthropicAdaptiveThinking { get; init; }
         public CapabilitySupport AnthropicManualThinking { get; init; }
+        public CapabilitySupport AnthropicDisabledThinking { get; init; }
+        public bool AnthropicDisabledThinkingLimitedToHigh { get; init; }
         public CapabilitySupport OpenAIProMode { get; init; }
         public CapabilitySupport OpenAIReasoningContext { get; init; }
-        public CapabilitySupport SamplingControls { get; init; } = CapabilitySupport.Supported;
-        public double MinimumTemperature { get; init; }
-        public double MaximumTemperature { get; init; }
         public IReadOnlySet<ReasoningEffort> ReasoningEfforts { get; init; } =
             new HashSet<ReasoningEffort>();
     }
 
     public static class ModelCapabilityRegistry
     {
+        internal static bool IsGemini4(string? model) =>
+            model?.StartsWith("gemini-4-", StringComparison.OrdinalIgnoreCase) == true ||
+            model?.StartsWith("models/gemini-4-", StringComparison.OrdinalIgnoreCase) == true;
+
         private static readonly IReadOnlySet<ReasoningEffort> ClaudeModernEfforts = Set(
             ReasoningEffort.Low,
             ReasoningEffort.Medium,
@@ -107,7 +110,8 @@ namespace LLMAbstraction.Core.Validation
 
         private static ModelCapabilityProfile ResolveClaude(string model, LLMApiSurface surface)
         {
-            if (StartsWith(model, "claude-sonnet-5") || StartsWith(model, "claude-opus-5"))
+            var version = System.Text.RegularExpressions.Regex.Replace(model, @"-\d{8}$", "").ToLowerInvariant();
+            if (version is "claude-sonnet-5" or "claude-opus-5" or "claude-haiku-5-5" or "claude-sonnet-5-5" or "claude-opus-5-5")
             {
                 return Known(LLMProvider.Claude, surface, model, "claude-5",
                     structured: CapabilitySupport.Supported,
@@ -116,8 +120,9 @@ namespace LLMAbstraction.Core.Validation
                     efforts: ClaudeModernEfforts,
                     adaptive: CapabilitySupport.Supported,
                     manual: CapabilitySupport.Unsupported,
-                    sampling: CapabilitySupport.Unsupported,
-                    maxTemperature: 1);
+                    disabled: version is "claude-opus-5-5" or "claude-sonnet-5-5"
+                        ? CapabilitySupport.Unsupported : CapabilitySupport.Supported,
+                    disabledLimitedToHigh: version is "claude-haiku-5-5" or "claude-opus-5");
             }
 
             if (StartsWith(model, "claude-sonnet-4-6") || StartsWith(model, "claude-opus-4-6"))
@@ -128,9 +133,7 @@ namespace LLMAbstraction.Core.Validation
                     reasoning: CapabilitySupport.Supported,
                     efforts: ClaudeModernEfforts,
                     adaptive: CapabilitySupport.Supported,
-                    manual: CapabilitySupport.Supported,
-                    sampling: CapabilitySupport.Supported,
-                    maxTemperature: 1);
+                    manual: CapabilitySupport.Supported);
             }
 
             if (StartsWith(model, "claude-opus-4-8") || StartsWith(model, "claude-opus-4-7"))
@@ -141,16 +144,21 @@ namespace LLMAbstraction.Core.Validation
                     reasoning: CapabilitySupport.Supported,
                     efforts: ClaudeModernEfforts,
                     adaptive: CapabilitySupport.Supported,
-                    manual: CapabilitySupport.Unsupported,
-                    sampling: CapabilitySupport.Supported,
-                    maxTemperature: 1);
+                    manual: CapabilitySupport.Unsupported);
             }
 
-            return Unknown(LLMProvider.Claude, surface, model, maxTemperature: 1);
+            return Unknown(LLMProvider.Claude, surface, model);
         }
 
         private static ModelCapabilityProfile ResolveOpenAI(string model, LLMApiSurface surface)
         {
+            if (StartsWith(model, "gpt-6-luna"))
+                return Known(LLMProvider.OpenAI, surface, model, "gpt-6-luna",
+                    structured: CapabilitySupport.Supported,
+                    reasoning: CapabilitySupport.Supported,
+                    efforts: OpenAI56Efforts,
+                    pro: CapabilitySupport.Supported);
+
             if (StartsWith(model, "gpt-5.6"))
             {
                 return Known(LLMProvider.OpenAI, surface, model, "gpt-5.6",
@@ -158,8 +166,7 @@ namespace LLMAbstraction.Core.Validation
                     reasoning: CapabilitySupport.Supported,
                     efforts: OpenAI56Efforts,
                     pro: CapabilitySupport.Supported,
-                    context: CapabilitySupport.Supported,
-                    maxTemperature: 2);
+                    context: CapabilitySupport.Supported);
             }
 
             if (StartsWith(model, "gpt-5.4-pro"))
@@ -167,8 +174,7 @@ namespace LLMAbstraction.Core.Validation
                 return Known(LLMProvider.OpenAI, surface, model, "gpt-5.4-pro",
                     structured: CapabilitySupport.Unsupported,
                     reasoning: CapabilitySupport.Supported,
-                    efforts: Set(ReasoningEffort.Medium, ReasoningEffort.High, ReasoningEffort.XHigh),
-                    maxTemperature: 2);
+                    efforts: Set(ReasoningEffort.Medium, ReasoningEffort.High, ReasoningEffort.XHigh));
             }
 
             if (StartsWith(model, "gpt-5.5") || StartsWith(model, "gpt-5.4"))
@@ -177,8 +183,7 @@ namespace LLMAbstraction.Core.Validation
                     structured: CapabilitySupport.Supported,
                     reasoning: CapabilitySupport.Supported,
                     efforts: Set(ReasoningEffort.None, ReasoningEffort.Low, ReasoningEffort.Medium,
-                        ReasoningEffort.High, ReasoningEffort.XHigh),
-                    maxTemperature: 2);
+                        ReasoningEffort.High, ReasoningEffort.XHigh));
             }
 
             if (StartsWith(model, "gpt-4.1") || StartsWith(model, "gpt-4o"))
@@ -186,15 +191,19 @@ namespace LLMAbstraction.Core.Validation
                 return Known(LLMProvider.OpenAI, surface, model, "gpt-4-class",
                     structured: CapabilitySupport.Supported,
                     reasoning: CapabilitySupport.Unsupported,
-                    efforts: Set(),
-                    maxTemperature: 2);
+                    efforts: Set());
             }
 
-            return Unknown(LLMProvider.OpenAI, surface, model, maxTemperature: 2);
+            return Unknown(LLMProvider.OpenAI, surface, model);
         }
 
         private static ModelCapabilityProfile ResolveGemini(string model, LLMApiSurface surface)
         {
+            if (StartsWith(model, "gemini-4-hydrogen"))
+                return GeminiKnown(model, surface, "gemini-4-hydrogen",
+                    Set(ReasoningEffort.Low, ReasoningEffort.Medium, ReasoningEffort.High, ReasoningEffort.XHigh),
+                    supportsGenerateContentBudget: true);
+
             if (StartsWith(model, "gemini-3.5-flash-lite"))
                 return GeminiKnown(model, surface, "gemini-3.5-flash-lite", GeminiAllLevels);
 
@@ -219,29 +228,28 @@ namespace LLMAbstraction.Core.Validation
 
             if (StartsWith(model, "gemini-2.5-pro") || StartsWith(model, "gemini-2.5-flash"))
             {
-                var profile = GeminiKnown(model, surface, "gemini-2.5",
+                return GeminiKnown(model, surface, "gemini-2.5",
                     surface == LLMApiSurface.GeminiInteractions
                         ? Set(ReasoningEffort.Low, ReasoningEffort.Medium, ReasoningEffort.High)
-                        : Set());
-                return CopyWithBudget(profile,
-                    surface == LLMApiSurface.GeminiGenerateContent
-                        ? CapabilitySupport.Supported
-                        : CapabilitySupport.Unsupported);
+                        : Set(),
+                    supportsGenerateContentBudget: true);
             }
 
-            return Unknown(LLMProvider.Gemini, surface, model, maxTemperature: 2);
+            return Unknown(LLMProvider.Gemini, surface, model);
         }
 
         private static ModelCapabilityProfile GeminiKnown(
             string model,
             LLMApiSurface surface,
             string family,
-            IReadOnlySet<ReasoningEffort> efforts) =>
+            IReadOnlySet<ReasoningEffort> efforts,
+            bool supportsGenerateContentBudget = false) =>
             Known(LLMProvider.Gemini, surface, model, family,
                 structured: CapabilitySupport.Supported,
                 reasoning: CapabilitySupport.Supported,
                 efforts: efforts,
-                maxTemperature: 2);
+                budget: supportsGenerateContentBudget && surface == LLMApiSurface.GeminiGenerateContent
+                    ? CapabilitySupport.Supported : CapabilitySupport.Unsupported);
 
         private static ModelCapabilityProfile Known(
             LLMProvider provider,
@@ -256,8 +264,9 @@ namespace LLMAbstraction.Core.Validation
             CapabilitySupport manual = CapabilitySupport.Unsupported,
             CapabilitySupport pro = CapabilitySupport.Unsupported,
             CapabilitySupport context = CapabilitySupport.Unsupported,
-            CapabilitySupport sampling = CapabilitySupport.Supported,
-            double maxTemperature = 2) => new()
+            CapabilitySupport disabled = CapabilitySupport.Unknown,
+            bool disabledLimitedToHigh = false,
+            CapabilitySupport budget = CapabilitySupport.Unsupported) => new()
         {
             Provider = provider,
             Surface = surface,
@@ -267,22 +276,20 @@ namespace LLMAbstraction.Core.Validation
             StructuredOutput = structured,
             JsonObjectOutput = jsonObject,
             Reasoning = reasoning,
-            ThinkingBudget = CapabilitySupport.Unsupported,
+            ThinkingBudget = budget,
             AnthropicAdaptiveThinking = adaptive,
             AnthropicManualThinking = manual,
+            AnthropicDisabledThinking = disabled,
+            AnthropicDisabledThinkingLimitedToHigh = disabledLimitedToHigh,
             OpenAIProMode = pro,
             OpenAIReasoningContext = context,
-            SamplingControls = sampling,
-            MinimumTemperature = 0,
-            MaximumTemperature = maxTemperature,
             ReasoningEfforts = efforts
         };
 
         private static ModelCapabilityProfile Unknown(
             LLMProvider provider,
             LLMApiSurface surface,
-            string model,
-            double maxTemperature) => new()
+            string model) => new()
         {
             Provider = provider,
             Surface = surface,
@@ -297,32 +304,6 @@ namespace LLMAbstraction.Core.Validation
             AnthropicManualThinking = CapabilitySupport.Unknown,
             OpenAIProMode = CapabilitySupport.Unknown,
             OpenAIReasoningContext = CapabilitySupport.Unknown,
-            SamplingControls = CapabilitySupport.Unknown,
-            MinimumTemperature = 0,
-            MaximumTemperature = maxTemperature
-        };
-
-        private static ModelCapabilityProfile CopyWithBudget(
-            ModelCapabilityProfile source,
-            CapabilitySupport budget) => new()
-        {
-            Provider = source.Provider,
-            Surface = source.Surface,
-            Model = source.Model,
-            Family = source.Family,
-            Recognition = source.Recognition,
-            StructuredOutput = source.StructuredOutput,
-            JsonObjectOutput = source.JsonObjectOutput,
-            Reasoning = source.Reasoning,
-            ThinkingBudget = budget,
-            AnthropicAdaptiveThinking = source.AnthropicAdaptiveThinking,
-            AnthropicManualThinking = source.AnthropicManualThinking,
-            OpenAIProMode = source.OpenAIProMode,
-            OpenAIReasoningContext = source.OpenAIReasoningContext,
-            SamplingControls = source.SamplingControls,
-            MinimumTemperature = source.MinimumTemperature,
-            MaximumTemperature = source.MaximumTemperature,
-            ReasoningEfforts = source.ReasoningEfforts
         };
 
         private static IReadOnlySet<ReasoningEffort> Set(params ReasoningEffort[] efforts) =>

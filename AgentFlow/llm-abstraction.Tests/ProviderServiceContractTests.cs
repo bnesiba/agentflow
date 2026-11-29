@@ -67,15 +67,19 @@ public sealed class ProviderServiceContractTests
         const string response = """
         {"id":"gem_1","model":"gemini-3.5-flash","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"Hi"}]}],"usage":{"total_input_tokens":1,"total_output_tokens":1,"total_tokens":2}}
         """;
-        var handler = new TestHttpMessageHandler(response);
+        var handler = new TestHttpMessageHandler(response, headers: new Dictionary<string, string>
+        {
+            ["x-goog-request-id"] = "req_gemini"
+        });
         using var client = new HttpClient(handler)
         {
             BaseAddress = new Uri("https://generativelanguage.googleapis.com/v1beta/")
         };
         var service = new GeminiService(client, "gemini-key");
 
-        await service.GenerateAsync(Request("gemini-3.5-flash"));
+        var result = await service.GenerateAsync(Request("gemini-3.5-flash"));
 
+        Assert.Equal("req_gemini", result.Transport!.RequestId);
         Assert.Equal(
             "https://generativelanguage.googleapis.com/v1beta/interactions",
             handler.LastRequest!.RequestUri!.ToString());
@@ -83,28 +87,6 @@ public sealed class ProviderServiceContractTests
         Assert.Equal("gemini-key", Assert.Single(handler.LastRequest.Headers.GetValues("x-goog-api-key")));
         Assert.Contains("\"store\":false", handler.LastRequestBody);
         Assert.Contains("\"type\":\"user_input\"", handler.LastRequestBody);
-    }
-
-    [Fact]
-    public async Task GeminiRoutesSamplingControlsToGenerateContent()
-    {
-        const string response = """
-        {"candidates":[{"content":{"role":"model","parts":[{"text":"Hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}
-        """;
-        var handler = new TestHttpMessageHandler(response);
-        using var client = new HttpClient(handler)
-        {
-            BaseAddress = new Uri("https://generativelanguage.googleapis.com/v1beta/")
-        };
-        var service = new GeminiService(client, "gemini-key");
-        var request = Request("gemini-3.5-flash");
-        request.Parameters.Temperature = 0.4;
-
-        await service.GenerateAsync(request);
-
-        Assert.EndsWith("models/gemini-3.5-flash:generateContent",
-            handler.LastRequest!.RequestUri!.AbsoluteUri);
-        Assert.Contains("\"temperature\":0.4", handler.LastRequestBody);
     }
 
     private static UnifiedRequest Request(string model) => new()
